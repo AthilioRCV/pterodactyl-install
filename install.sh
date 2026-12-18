@@ -1,6 +1,8 @@
 #!/bin/bash
 
 export DEBIAN_FRONTEND=noninteractive
+set -Eeuo pipefail
+trap 'echo -e "\033[1;31m[ERRO] Falha na linha ${LINENO}. Consulte a mensagem acima.\033[0m"' ERR
 
 # --- 0. CHECAGEM DE ROOT E SISTEMA ---
 # Checar Root logo de cara
@@ -94,40 +96,64 @@ fi
 echo -e "${YELLOW}[1/8] Configurando repositórios e instalando pacotes base...${NC}"
 
 if [[ "$OS" == "ubuntu" || "$OS" == "debian" ]]; then
-    
-    apt-get update -y -qq
-    apt-get install -y -qq curl apt-transport-https ca-certificates gnupg tar unzip git redis-server mariadb-server nginx certbot python3-certbot-nginx > /dev/null
-    
-    if [ "$OS" == "ubuntu" ]; then
-        apt-get install -y -qq software-properties-common > /dev/null
-        LC_ALL=C.UTF-8 add-apt-repository -y ppa:ondrej/php > /dev/null 2>&1
+    # Atualiza os pacotes do sistema antes de instalar as dependências.
+    apt-get update -y
+    apt-get upgrade -y
+    apt-get install -y curl ca-certificates gnupg lsb-release apt-transport-https \
+        tar unzip git redis-server mariadb-server nginx certbot python3-certbot-nginx \
+        software-properties-common
+
+    # PHP 8.3: série compatível com o Pterodactyl; instala o patch mais recente disponível.
+    if [[ "$OS" == "ubuntu" ]]; then
+        add-apt-repository -y ppa:ondrej/php
     else
-        curl -sSL https://packages.sury.org/php/README.txt | bash -x > /dev/null 2>&1
+        curl -fsSL https://packages.sury.org/php/README.txt | bash
     fi
-    apt-get update -y -qq
-    apt-get install -y -qq php8.3 php8.3-{common,cli,gd,mysql,mbstring,bcmath,xml,fpm,curl,zip,intl} > /dev/null
-    
+    apt-get update -y
+    apt-get install -y php8.3 php8.3-{common,cli,gd,mysql,mbstring,bcmath,xml,fpm,curl,zip,intl}
+
     WEB_USER="www-data"
     PHP_SOCKET="unix:/run/php/php8.3-fpm.sock"
     NGINX_CONF_DIR="/etc/nginx/sites-available"
 
 elif [[ "$OS" =~ ^(rocky|almalinux|rhel)$ ]]; then
-    dnf install -y -q epel-release curl tar unzip git redis mariadb-server nginx certbot python3-certbot-nginx > /dev/null
-    dnf install -y -q https://rpms.remirepo.net/enterprise/remi-release-${VER%%.*}.rpm > /dev/null
-    dnf module reset php -y -q && dnf module enable php:remi-8.3 -y -q > /dev/null
-    dnf install -y -q php php-{common,cli,gd,mysqlnd,mbstring,bcmath,xml,fpm,curl,zip,intl} > /dev/null
-    systemctl enable --now mariadb redis php-fpm nginx > /dev/null
-    
+    dnf upgrade -y
+    dnf install -y epel-release
+    dnf install -y curl ca-certificates tar unzip git redis mariadb-server nginx certbot python3-certbot-nginx
+    dnf install -y "https://rpms.remirepo.net/enterprise/remi-release-${VER%%.*}.rpm"
+    dnf module reset php -y
+    dnf module enable php:remi-8.3 -y
+    dnf install -y php php-{common,cli,gd,mysqlnd,mbstring,bcmath,xml,fpm,curl,zip,intl}
+
     WEB_USER="nginx"
     PHP_SOCKET="unix:/run/php-fpm/www.sock"
     NGINX_CONF_DIR="/etc/nginx/conf.d"
+else
+    echo -e "${RED}[ERRO] Sistema não suportado: ${OS}. Use Ubuntu, Debian, Rocky Linux ou AlmaLinux.${NC}"
+    exit 1
 fi
 
-# Instalar Composer e Docker
-curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer > /dev/null 2>&1
-curl -sSL https://get.docker.com/ | CHANNEL=stable bash > /dev/null 2>&1
-systemctl enable --now docker > /dev/null 2>&1
+# Composer: baixa a versão estável atual e valida a assinatura oficial.
+EXPECTED_SIGNATURE="$(curl -fsSL https://composer.github.io/installer.sig)"
+php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');"
+ACTUAL_SIGNATURE="$(php -r "echo hash_file('sha384', 'composer-setup.php');")"
+if [[ "$EXPECTED_SIGNATURE" != "$ACTUAL_SIGNATURE" ]]; then
+    rm -f composer-setup.php
+    echo -e "${RED}[ERRO] Assinatura do instalador do Composer inválida.${NC}"
+    exit 1
+fi
+php composer-setup.php --install-dir=/usr/local/bin --filename=composer
+rm -f composer-setup.php
 
+# Docker Stable: instala a release estável mais recente.
+curl -fsSL https://get.docker.com | CHANNEL=stable sh
+systemctl enable --now docker
+systemctl enable --now mariadb nginx
+if [[ "$OS" == "ubuntu" || "$OS" == "debian" ]]; then
+    systemctl enable --now redis-server
+else
+    systemctl enable --now redis
+fi
 # --- 3. CONFIGURANDO FIREWALL & SWAP ---
 echo -e "${YELLOW}[2/8] Configurando Firewall e Swap...${NC}"
 # Swap
@@ -172,13 +198,13 @@ mysql -u root -e "FLUSH PRIVILEGES;"
 echo -e "${YELLOW}[4/8] Baixando e configurando o Painel...${NC}"
 mkdir -p /var/www/pterodactyl
 cd /var/www/pterodactyl
-curl -sSLo panel.tar.gz https://github.com/pterodactyl/panel/releases/latest/download/panel.tar.gz
+curl -fSL --retry 3 --retry-delay 2 -o panel.tar.gz https://github.com/pterodactyl/panel/releases/latest/download/panel.tar.gz
 tar -xzf panel.tar.gz && chmod -R 755 storage/* bootstrap/cache/
 cp .env.example .env
 
 # Instalar dependências do PHP com no-interaction
 export COMPOSER_ALLOW_SUPERUSER=1
-composer install --no-dev --optimize-autoloader --no-interaction -q
+composer install --no-dev --optimize-autoloader --no-interaction
 
 # --- BLINDAGEM MÁXIMA DO ARTISAN ---
 php artisan key:generate --force --no-interaction -q
@@ -244,7 +270,12 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now pteroq.service > /dev/null 2>&1
+systemctl enable --now pteroq.service
+if systemctl list-unit-files | grep -q '^php8.3-fpm.service'; then
+    systemctl enable --now php8.3-fpm
+elif systemctl list-unit-files | grep -q '^php-fpm.service'; then
+    systemctl enable --now php-fpm
+fi
 
 # --- 6. CONFIGURANDO NGINX E SSL DO PAINEL ---
 echo -e "${YELLOW}[6/8] Configurando Nginx e SSL do Painel...${NC}"
@@ -301,6 +332,8 @@ if [[ "$OS" == "ubuntu" || "$OS" == "debian" ]]; then
     ln -s ${NGINX_CONF_DIR}/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf 2>/dev/null
 fi
 
+nginx -t
+systemctl enable --now nginx
 systemctl restart nginx
 
 # Aplicar SSL no Painel
@@ -321,7 +354,7 @@ if [[ "$NODE_USE_SSL" =~ ^[Yy]$ ]]; then
 fi
 
 mkdir -p /etc/pterodactyl /var/lib/pterodactyl
-curl -sSL -o /usr/local/bin/wings "https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_amd64"
+curl -fSL --retry 3 --retry-delay 2 -o /usr/local/bin/wings "https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_amd64"
 chmod +x /usr/local/bin/wings
 
 cat <<EOF > /etc/systemd/system/wings.service
@@ -344,11 +377,15 @@ RestartSec=10s
 WantedBy=multi-user.target
 EOF
 
-systemctl daemon-reload && systemctl enable wings > /dev/null 2>&1
+systemctl daemon-reload && systemctl enable wings
 
 echo -e "${YELLOW}[8/8] Limpando arquivos temporários...${NC}"
-apt-get autoremove -y > /dev/null 2>&1
-apt-get clean > /dev/null 2>&1
+if [[ "$OS" == "ubuntu" || "$OS" == "debian" ]]; then
+    apt-get autoremove -y
+    apt-get clean
+elif command -v dnf >/dev/null 2>&1; then
+    dnf clean all
+fi
 
 echo -e "${GREEN}======================================================${NC}"
 echo -e "${CYAN} INSTALAÇÃO NOVASTACK CLOUD CONCLUÍDA COM SUCESSO!${NC}"
@@ -366,6 +403,6 @@ else
 fi
 echo -e "4. Salve, vá na aba 'Configuration' do Node criado e clique em 'Generate Token'."
 echo -e "5. Copie o bloco de código que aparecer, cole no arquivo /etc/pterodactyl/config.yml do servidor."
-echo -e "6. Inicie o Wings rodando no terminal: systemctl start wings"
+echo -e "6. Depois de salvar o config.yml, inicie: systemctl start wings"
 echo -e "7. Quer um suporte proficional? Entre em contato com AthilioDev Dc: athdanortee"
 echo -e "${GREEN}======================================================${NC}"
